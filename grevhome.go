@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -147,11 +148,15 @@ func (g *GrevHome) do(ctx context.Context, method, path string, body, out any) e
 	if key != "" {
 		req.Header.Set("X-GrevDot-Key", key)
 	}
+	sent := time.Now()
 	resp, err := g.hc.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if !strings.Contains(path, "wait=") { // a long wait would skew the round trip
+		syncClock(resp.Header, sent, time.Now())
+	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return ErrRemoved

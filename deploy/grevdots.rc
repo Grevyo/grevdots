@@ -1,0 +1,13 @@
+
+# GrevDots: start once Wi-Fi is up; init restarts it if it stops.
+# init may not start the su domain, but it may start adbd, which is permissive on
+# this userdebug build and may switch to su; start.sh does that switch.
+# (Appended to /system/etc/init/grev.rc by deploy/install.sh.)
+service grevdots /system/bin/sh /data/local/grev/start.sh
+    user root
+    group root input audio inet net_raw
+    seclabel u:r:adbd:s0
+    disabled
+
+on property:grev.wifi=done
+    start grevdots

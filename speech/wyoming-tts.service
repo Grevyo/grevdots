@@ -1,0 +1,7 @@
+[Unit]
+Description=Wyoming text-to-speech (Piper) for GrevDots
+[Service]
+ExecStart=%h/.local/bin/wyoming-piper --uri tcp://0.0.0.0:10200 --voice en_GB-alba-medium --data-dir %h/.local/share/wyoming/piper --download-dir %h/.local/share/wyoming/piper
+Restart=always
+[Install]
+WantedBy=default.target
