@@ -214,6 +214,7 @@ func (d *Dot) settingsLoop(ctx context.Context) error {
 			}
 			d.pokeState()
 		}
+		d.setTabletSpeaker(me.Speaker)
 		for _, c := range me.Commands {
 			d.command(c)
 		}
@@ -331,7 +332,7 @@ func (d *Dot) stateLoop() {
 			continue
 		}
 		d.mu.Lock()
-		st := State{Volume: d.volume, Muted: d.muted, Version: dotVersion, Address: myAddress(), Model: dotModel}
+		st := State{Volume: d.volume, Muted: d.muted, Version: dotVersion, Address: myAddress(), Model: dotModel, Can: tabletCan()}
 		d.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := d.gh.ReportState(ctx, st); err != nil && !errors.Is(err, ErrRemoved) {

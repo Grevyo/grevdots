@@ -81,6 +81,8 @@ type Me struct {
 	Revision int64     `json:"revision"`
 	Settings Settings  `json:"settings"`
 	Commands []Command `json:"commands"`
+
+	Speaker *SpeakerInfo `json:"speaker"` // while this Dot is the tablet's speaker, else null
 }
 
 // Reply is what /me/press and /me/ask return.
@@ -97,6 +99,8 @@ type State struct {
 	Version string `json:"version"`
 	Address string `json:"address"`
 	Model   string `json:"model"`
+
+	Can []string `json:"can,omitempty"` // ["speaker"] once the tablet can use it
 }
 
 type GrevHome struct {
