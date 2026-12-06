@@ -71,8 +71,9 @@ func DefaultSettings() Settings {
 }
 
 type Command struct {
-	Kind string `json:"kind"`
-	Text string `json:"text"`
+	Kind   string `json:"kind"`
+	Text   string `json:"text"`
+	Member string `json:"member"` // learn-voice: whose voice
 }
 
 type Me struct {
@@ -218,10 +219,19 @@ func (g *GrevHome) Press(ctx context.Context, button string, hold bool) (*Reply,
 	return &r, err
 }
 
-func (g *GrevHome) Ask(ctx context.Context, text string) (*Reply, error) {
+// Ask sends what was heard; voice is its Voice ID embedding, left out when nil.
+func (g *GrevHome) Ask(ctx context.Context, text string, voice []float32) (*Reply, error) {
 	var r Reply
-	err := g.do(ctx, "POST", "/dots/me/ask", map[string]string{"text": text}, &r)
+	err := g.do(ctx, "POST", "/dots/me/ask", struct {
+		Text  string    `json:"text"`
+		Voice []float32 `json:"voice,omitempty"`
+	}{text, voice}, &r)
 	return &r, err
+}
+
+// LearnVoice sends one voiceprint of member while learning their voice.
+func (g *GrevHome) LearnVoice(ctx context.Context, member string, voice []float32) error {
+	return g.do(ctx, "POST", "/dots/me/voice", map[string]any{"member": member, "voice": voice}, nil)
 }
 
 // Reachable reports whether host answers on the GrevDots port like Grev Home:

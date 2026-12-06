@@ -230,6 +230,8 @@ func (d *Dot) command(c Command) {
 		go d.playChime()
 	case "say":
 		go d.say(c.Text)
+	case "learn-voice":
+		go d.learnVoice(c.Member, c.Text)
 	}
 }
 
@@ -762,6 +764,7 @@ func (d *Dot) listenAndAsk(follow bool) {
 		return
 	}
 	d.ring.Set(ModeThinking)
+	voice := d.startEmbed(audio) // Voice ID alongside Whisper, on the same recording
 	text, err := Transcribe(d.speechAddr(d.cfg.STTPort), audio)
 	text = strings.TrimSpace(text)
 	if err != nil || text == "" {
@@ -773,7 +776,7 @@ func (d *Dot) listenAndAsk(follow bool) {
 	}
 	logf("heard %d characters", len(text)) // what's said stays out of the log
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	r, err := d.gh.Ask(ctx, text)
+	r, err := d.gh.Ask(ctx, text, voice())
 	cancel()
 	d.ring.Set(ModeIdle)
 	if err != nil {
