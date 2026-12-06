@@ -1,7 +1,0 @@
-[Unit]
-Description=Wyoming wake word (openWakeWord) for GrevDots
-[Service]
-ExecStart=%h/.local/bin/wyoming-openwakeword --uri tcp://0.0.0.0:10400 --preload-model alexa
-Restart=always
-[Install]
-WantedBy=default.target

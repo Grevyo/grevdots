@@ -1,6 +1,6 @@
 package main
 
-// Hardware checks, run by hand over adb: grevdots -test ring|chime|buttons|mic
+// Hardware checks, run by hand over adb: grevdots -test ring|chime|buttons|mic|speech
 
 import (
 	"fmt"
@@ -63,7 +63,57 @@ func runTest(d *Dot, what string) {
 				return
 			}
 		}
+	case "speech":
+		// Round trip through the speech server, without the speaker or mic:
+		// Piper says a sentence, and the speech-to-text service hears it back.
+		const text = "What is the weather like tomorrow?"
+		start := time.Now()
+		var pcm []byte
+		rate := 0
+		err := Synthesize(d.speechAddr(d.cfg.TTSPort), d.cfg.Voice, text, func(r int, p []byte) error {
+			rate = r
+			pcm = append(pcm, p...)
+			return nil
+		})
+		if err != nil {
+			fmt.Println("speech: text-to-speech:", err)
+			return
+		}
+		fmt.Printf("speech: said %q: %.1f s of audio at %d Hz in %s\n",
+			text, float64(len(pcm))/2/float64(rate), rate, time.Since(start).Round(time.Millisecond))
+		start = time.Now()
+		heard, err := Transcribe(d.speechAddr(d.cfg.STTPort), to16k(pcm, rate))
+		if err != nil {
+			fmt.Println("speech: speech-to-text:", err)
+			return
+		}
+		fmt.Printf("speech: heard %q in %s\n", heard, time.Since(start).Round(time.Millisecond))
+		w, err := wyDial(d.speechAddr(d.cfg.WakePort))
+		if err != nil {
+			fmt.Println("speech: wake word:", err)
+			return
+		}
+		w.Close()
+		fmt.Println("speech: wake word service answers")
 	default:
 		fmt.Println("unknown test:", what)
 	}
+}
+
+// to16k converts 16-bit mono audio to 16 kHz by linear interpolation.
+func to16k(pcm []byte, rate int) []byte {
+	if rate == 16000 {
+		return pcm
+	}
+	n := len(pcm) / 2
+	out := make([]byte, 0, n*16000/rate*2+2)
+	at := func(i int) float64 { return float64(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8)) }
+	step := float64(rate) / 16000
+	for pos := 0.0; int(pos)+1 < n; pos += step {
+		i := int(pos)
+		f := pos - float64(i)
+		v := int16(at(i)*(1-f) + at(i+1)*f)
+		out = append(out, byte(v), byte(uint16(v)>>8))
+	}
+	return out
 }

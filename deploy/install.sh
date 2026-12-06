@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build GrevDots and install it on a rooted Echo Dot (2nd gen) connected by adb.
 #   deploy/install.sh            build, push, and make sure it starts on boot
-#   deploy/install.sh --usb      also forward the speech ports to this computer over USB
+# adb is only for installing: afterwards the Dot runs on its own from wall power.
 # Needs Go and adb. The Dot must already have /system/etc/init/grev.rc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,10 +26,6 @@ if ! adb shell 'grep -q "^service grevdots" /system/etc/init/grev.rc'; then
     until [ "$(adb shell getprop grev.wifi | tr -d '\r')" = done ]; do sleep 2; done
 else
     adb shell 'setprop ctl.restart grevdots'
-fi
-
-if [ "${1:-}" = --usb ]; then
-    for p in 10400 10300 10200; do adb reverse tcp:$p tcp:$p; done
 fi
 
 sleep 5

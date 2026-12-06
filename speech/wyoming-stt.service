@@ -1,7 +1,0 @@
-[Unit]
-Description=Wyoming speech-to-text (faster-whisper) for GrevDots
-[Service]
-ExecStart=%h/.local/bin/wyoming-faster-whisper --uri tcp://0.0.0.0:10300 --model base-int8 --language en --device cpu --data-dir %h/.local/share/wyoming/whisper --download-dir %h/.local/share/wyoming/whisper
-Restart=always
-[Install]
-WantedBy=default.target

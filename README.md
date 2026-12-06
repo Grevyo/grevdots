@@ -17,21 +17,18 @@ Turns a rooted Echo Dot (2nd gen) into a voice speaker for [Grev Home](https://g
 | Dot `/data/local/grev/grevdots.log` | log; one old copy kept as `.log.1` past 1 MB |
 | Dot `/system/etc/init/grev.rc` | keeps Amazon's services off; `deploy/grevdots.rc` adds the boot service |
 | Tablet, port 8471 | Grev Home's GrevDots API (`/dots/...`) |
-| Speech server, ports 10400 / 10300 / 10200 | Wyoming openWakeWord, faster-whisper, Piper (`speech/`) |
+| GrevZima (192.168.1.2), ports 10400 / 10300 / 10200 | Wyoming openWakeWord, faster-whisper, Piper in Docker (`speech/grevzima.sh`) |
+
+Once installed the Dot runs on its own from wall power: it starts from `grev.rc`, finds Grev Home over Wi-Fi,
+sets its clock from it, and uses the speech services on GrevZima. No computer needs to be connected.
 
 ## Install on a Dot
 
-The Dot must be rooted with `grev.rc` in place and connected by adb.
+The Dot must be rooted with `grev.rc` in place and connected by adb (only while installing).
 
 ```sh
 deploy/install.sh          # build, push, add the boot service (reboots once)
-deploy/install.sh --usb    # the same, and reach the speech server over USB
-```
-
-Point it at the speech server, or at `127.0.0.1` when using `--usb`:
-
-```sh
-adb shell /data/local/grev/grevdots -speech 192.168.1.143
+adb shell /data/local/grev/grevdots -speech 192.168.1.2
 adb shell setprop ctl.restart grevdots
 ```
 
@@ -39,23 +36,14 @@ Leave the Grev Home address empty and it searches the network; or set it with `-
 
 ## Speech server
 
-On a Linux machine that stays on:
+The three services run as Docker containers on GrevZima, CPU only, restarting by themselves:
 
 ```sh
-uv tool install --python 3.11 wyoming-openwakeword --with 'numpy<2'
-uv tool install --python 3.11 wyoming-faster-whisper
-uv tool install --python 3.11 wyoming-piper
-cp speech/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now wyoming-wake wyoming-stt wyoming-tts
-loginctl enable-linger "$USER"   # keep them running when logged out
+ssh grevzima 'sh -s' < speech/grevzima.sh
 ```
 
-Allow the Dots through its firewall, for example with ufw:
-
-```sh
-sudo ufw allow from 192.168.1.0/24 to any port 10200:10400 proto tcp
-```
+Models are kept in `/DATA/AppData/grevdots-speech`. Remove with
+`docker rm -f grevdots-wake grevdots-stt grevdots-tts`.
 
 ## Checks
 
@@ -64,7 +52,9 @@ adb shell /data/local/grev/grevdots -test ring      # red, green, blue, then a p
 adb shell /data/local/grev/grevdots -test chime
 adb shell /data/local/grev/grevdots -test buttons   # press each, short then held
 adb shell /data/local/grev/grevdots -test mic
+adb shell /data/local/grev/grevdots -test speech    # speak and hear back via the speech server
 go test ./...
 ```
 
-Stop the service first (`adb shell stop grevdots`) so the checks have the hardware to themselves.
+Stop the service first (`adb shell stop grevdots`) so the ring, chime, buttons and mic checks have the
+hardware to themselves; the speech check can run alongside it.

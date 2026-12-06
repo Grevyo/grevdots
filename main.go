@@ -41,7 +41,7 @@ func main() {
 	cfgFlag := flag.String("config", configPath, "settings file")
 	grevHome := flag.String("grev-home", "", "set the Grev Home address (tablet IP) and save it")
 	speech := flag.String("speech", "", "set the speech server address and save it")
-	test := flag.String("test", "", "hardware check: ring|chime|buttons|mic")
+	test := flag.String("test", "", "hardware check: ring|chime|buttons|mic|speech")
 	flag.Parse()
 	configPath = *cfgFlag
 
