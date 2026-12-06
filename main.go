@@ -583,6 +583,7 @@ func (d *Dot) streamWake() error {
 var followUp atomic.Bool
 
 func (d *Dot) voiceLoop() {
+	go d.watchRoom()
 	for range d.wake {
 		follow := followUp.Swap(false)
 		if d.isMuted() {
@@ -595,35 +596,127 @@ func (d *Dot) voiceLoop() {
 // When to stop recording (every recording, after the wake word or listen: true).
 const (
 	echoSkip      = 150 * time.Millisecond  // listen: true only: thrown away after the Dot stops speaking
-	noiseWindow   = 200 * time.Millisecond  // room noise measured before listening
+	noiseWindow   = 200 * time.Millisecond  // room noise: the 200 ms before listening (see roomNoise)
+	roomHistory   = 2 * time.Second         // how much idle mic level is kept to choose that from
 	endQuiet      = 1500 * time.Millisecond // continuous quiet after speech that ends it
 	noSpeechLimit = 5 * time.Second         // nobody started speaking: give up, send nothing
 	minRecording  = 1500 * time.Millisecond // never stop before this
 	maxRecording  = 15 * time.Second        // always stop here
 )
 
-// Loudness compared with the room's noise level (ratios, not fixed levels).
-const (
-	speechRatio = 3.0 // speech is clearly louder than the room
-	quietRatio  = 2.0 // quiet is close to the room's level
-)
+// Loudness compared with the room's noise level (a ratio, not a fixed level).
+const speechRatio = 3.0 // speech is clearly louder than the room; anything below is quiet
 
-// record captures speech. The first noiseWindow measures the room; speech is
-// louder than speechRatio times that, quiet below quietRatio times it. After
-// speech has started it stops on endQuiet of continuous quiet; with no speech
-// it gives up after noSpeechLimit. Never shorter than minRecording, never
-// longer than maxRecording. With follow, the first echoSkip is thrown away
-// (the Dot's own echo); the microphone itself stays open throughout.
-func (d *Dot) record(follow bool) []byte {
+func pcmDur(b []byte) time.Duration { return time.Duration(len(b)/2) * time.Second / micRate }
+
+type roomLevel struct {
+	level float64
+	dur   time.Duration
+}
+
+// room holds the mic's level over the last roomHistory of idle time: while the
+// Dot is speaking or listening (busy) nothing is added, so its newest entries
+// are from just before it became busy.
+var room struct {
+	mu     sync.Mutex
+	levels []roomLevel
+}
+
+// watchRoom keeps room up to date from the microphone. Right after the Dot
+// stops being busy it skips echoSkip, so its own echo isn't taken as the room.
+func (d *Dot) watchRoom() {
 	mic := d.mic.Subscribe()
 	defer d.mic.Unsubscribe(mic)
-	dur := func(b []byte) time.Duration { return time.Duration(len(b)/2) * time.Second / micRate }
+	wasBusy := false
+	var skip time.Duration
+	for pcm := range mic {
+		busy := d.isBusy()
+		if busy {
+			wasBusy = true
+			continue
+		}
+		if wasBusy {
+			wasBusy = false
+			skip = echoSkip
+		}
+		if skip > 0 {
+			skip -= pcmDur(pcm)
+			continue
+		}
+		room.mu.Lock()
+		room.levels = append(room.levels, roomLevel{rms(pcm), pcmDur(pcm)})
+		var total time.Duration
+		for _, l := range room.levels {
+			total += l.dur
+		}
+		for len(room.levels) > 0 && total-room.levels[0].dur >= roomHistory {
+			total -= room.levels[0].dur
+			room.levels = room.levels[1:]
+		}
+		room.mu.Unlock()
+	}
+}
+
+// roomNoise is the room's noise level before listening: for listen: true the
+// noiseWindow just before the Dot started speaking; after the wake word the
+// quietest noiseWindow of the history, since the newest part is the wake word
+// itself. 0 if nothing has been heard yet.
+func roomNoise(follow bool) float64 {
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	ls := room.levels
+	mean := func(w []roomLevel) float64 {
+		var sum float64
+		var t time.Duration
+		for _, l := range w {
+			sum += l.level * float64(l.dur)
+			t += l.dur
+		}
+		if t == 0 {
+			return 0
+		}
+		return sum / float64(t)
+	}
+	window := func(end int) ([]roomLevel, bool) { // the noiseWindow ending at ls[end-1]; false if shorter
+		var t time.Duration
+		start := end
+		for start > 0 && t < noiseWindow {
+			start--
+			t += ls[start].dur
+		}
+		return ls[start:end], t >= noiseWindow
+	}
+	newest, _ := window(len(ls))
+	best := mean(newest)
+	if follow {
+		return best
+	}
+	for end := len(ls) - 1; end > 0; end-- {
+		w, full := window(end)
+		if !full {
+			break
+		}
+		best = math.Min(best, mean(w))
+	}
+	return best
+}
+
+// record captures speech, counting from its first chunk. noise is the room's
+// level measured before listening (roomNoise); speech is louder than
+// speechRatio times that, and anything below is quiet. After speech has
+// started it stops on endQuiet of continuous quiet; with no speech it gives
+// up after noSpeechLimit. Never shorter than minRecording, never longer than
+// maxRecording. With follow, the first echoSkip is thrown away (the Dot's own
+// echo); the microphone itself stays open throughout.
+func (d *Dot) record(follow bool, noise float64) []byte {
+	mic := d.mic.Subscribe()
+	defer d.mic.Unsubscribe(mic)
+	dur := pcmDur
 	var audio []byte
 	var skipped time.Duration
-	var noise float64
-	var noiseLen int
 	started := false
 	quiet := time.Duration(0)
+	floor := math.Max(noise, 1) // a completely silent room would make any sound speech
 	for pcm := range mic {
 		if follow && skipped < echoSkip {
 			skipped += dur(pcm)
@@ -632,20 +725,12 @@ func (d *Dot) record(follow bool) []byte {
 		audio = append(audio, pcm...)
 		level := rms(pcm)
 		elapsed := dur(audio)
-		if elapsed <= noiseWindow { // measure the room's noise level
-			noise = (noise*float64(noiseLen) + level*float64(len(pcm))) / float64(noiseLen+len(pcm))
-			noiseLen += len(pcm)
-			continue
-		}
-		floor := math.Max(noise, 1) // a completely silent room would make any sound speech
 		switch {
 		case level > floor*speechRatio:
 			started = true
 			quiet = 0
-		case started && level < floor*quietRatio:
-			quiet += dur(pcm)
 		case started:
-			quiet = 0 // not close to the room's level: still speaking
+			quiet += dur(pcm) // anything below clear speech counts as quiet (a fan or TV can't hold it open)
 		}
 		switch {
 		case elapsed >= maxRecording:
@@ -664,12 +749,13 @@ func (d *Dot) record(follow bool) []byte {
 }
 
 func (d *Dot) listenAndAsk(follow bool) {
+	noise := roomNoise(follow)
 	d.setBusy(true)
 	if !follow && d.chimeOn() {
 		d.playChime()
 	}
 	d.ring.Set(ModeListening)
-	audio := d.record(follow)
+	audio := d.record(follow, noise)
 	d.setBusy(false)
 	if len(audio) == 0 {
 		d.ring.Set(ModeIdle)
