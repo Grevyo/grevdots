@@ -18,7 +18,7 @@ const (
 	tabletSpeakerPort = 8472
 	tabletRate        = 48000               // the stream: raw 48 kHz 16-bit signed little-endian mono, no header
 	tabletChunk       = tabletRate / 50 * 2 // 20 ms of it, in bytes
-	tabletQueue       = 3                   // chunks waiting to play (60 ms; with the speaker's own ~85 ms, about 150 ms)
+	tabletQueue       = 6                   // chunks waiting to play (120 ms)
 	firewallCheck     = 30 * time.Second    // how often the firewall rule for the port is checked
 	tabletHeader      = "X-GrevDot-Speaker" // carries the token
 	homeNetwork       = "192.168.0.0/16"    // where the tablet may connect from
