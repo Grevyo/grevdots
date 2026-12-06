@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata" // the Dot has no usable zoneinfo for Go
 )
@@ -406,6 +408,7 @@ func (d *Dot) handleReply(r *Reply, ev ButtonEvent) {
 		d.say(*r.Say)
 	}
 	if r.Listen {
+		followUp.Store(true) // record straight after speaking: no wake word, no chime
 		d.triggerListen()
 	}
 }
@@ -576,58 +579,97 @@ func (d *Dot) streamWake() error {
 	}
 }
 
+// followUp is set when Grev Home's answer asked to listen again (listen: true).
+var followUp atomic.Bool
+
 func (d *Dot) voiceLoop() {
 	for range d.wake {
+		follow := followUp.Swap(false)
 		if d.isMuted() {
 			continue
 		}
-		d.listenAndAsk()
+		d.listenAndAsk(follow)
 	}
 }
 
-// record captures speech until about 0.8 s of silence, or 8 s at most.
-func (d *Dot) record() []byte {
+// When to stop recording (every recording, after the wake word or listen: true).
+const (
+	echoSkip      = 150 * time.Millisecond  // listen: true only: thrown away after the Dot stops speaking
+	noiseWindow   = 200 * time.Millisecond  // room noise measured before listening
+	endQuiet      = 1500 * time.Millisecond // continuous quiet after speech that ends it
+	noSpeechLimit = 5 * time.Second         // nobody started speaking: give up, send nothing
+	minRecording  = 1500 * time.Millisecond // never stop before this
+	maxRecording  = 15 * time.Second        // always stop here
+)
+
+// Loudness compared with the room's noise level (ratios, not fixed levels).
+const (
+	speechRatio = 3.0 // speech is clearly louder than the room
+	quietRatio  = 2.0 // quiet is close to the room's level
+)
+
+// record captures speech. The first noiseWindow measures the room; speech is
+// louder than speechRatio times that, quiet below quietRatio times it. After
+// speech has started it stops on endQuiet of continuous quiet; with no speech
+// it gives up after noSpeechLimit. Never shorter than minRecording, never
+// longer than maxRecording. With follow, the first echoSkip is thrown away
+// (the Dot's own echo); the microphone itself stays open throughout.
+func (d *Dot) record(follow bool) []byte {
 	mic := d.mic.Subscribe()
 	defer d.mic.Unsubscribe(mic)
+	dur := func(b []byte) time.Duration { return time.Duration(len(b)/2) * time.Second / micRate }
 	var audio []byte
+	var skipped time.Duration
 	var noise float64
+	var noiseLen int
 	started := false
-	silence := time.Duration(0)
-	begin := time.Now()
+	quiet := time.Duration(0)
 	for pcm := range mic {
-		audio = append(audio, pcm...)
-		level := rms(pcm)
-		elapsed := time.Since(begin)
-		if elapsed < 250*time.Millisecond { // learn the room's background level
-			noise = (noise*float64(len(audio)-len(pcm)) + level*float64(len(pcm))) / float64(len(audio))
+		if follow && skipped < echoSkip {
+			skipped += dur(pcm)
 			continue
 		}
-		thresh := noise*2.5 + 150
-		if level > thresh {
+		audio = append(audio, pcm...)
+		level := rms(pcm)
+		elapsed := dur(audio)
+		if elapsed <= noiseWindow { // measure the room's noise level
+			noise = (noise*float64(noiseLen) + level*float64(len(pcm))) / float64(noiseLen+len(pcm))
+			noiseLen += len(pcm)
+			continue
+		}
+		floor := math.Max(noise, 1) // a completely silent room would make any sound speech
+		switch {
+		case level > floor*speechRatio:
 			started = true
-			silence = 0
-		} else if started {
-			silence += 16 * time.Millisecond
+			quiet = 0
+		case started && level < floor*quietRatio:
+			quiet += dur(pcm)
+		case started:
+			quiet = 0 // not close to the room's level: still speaking
 		}
 		switch {
-		case started && silence > 800*time.Millisecond:
+		case elapsed >= maxRecording:
+			if !started {
+				return nil
+			}
 			return audio
-		case !started && elapsed > 5*time.Second:
+		case elapsed < minRecording:
+		case started && quiet >= endQuiet:
+			return audio
+		case !started && elapsed >= noSpeechLimit:
 			return nil
-		case elapsed > 8*time.Second:
-			return audio
 		}
 	}
 	return audio
 }
 
-func (d *Dot) listenAndAsk() {
+func (d *Dot) listenAndAsk(follow bool) {
 	d.setBusy(true)
-	if d.chimeOn() {
+	if !follow && d.chimeOn() {
 		d.playChime()
 	}
 	d.ring.Set(ModeListening)
-	audio := d.record()
+	audio := d.record(follow)
 	d.setBusy(false)
 	if len(audio) == 0 {
 		d.ring.Set(ModeIdle)
