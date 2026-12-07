@@ -15,8 +15,7 @@ func TestResampleChunks(t *testing.T) {
 				chunk[i] = byte(i)
 			}
 			for k := 0; k < 50; k++ {
-				st := s.resample(chunk)
-				out += len(st) / 4
+				out += len(s.resample(chunk))
 			}
 			want := float64(size*50) * 48000 / float64(rate)
 			if d := float64(out) - want; d > 2 || d < -2 {
@@ -30,14 +29,11 @@ func TestResampleChunks(t *testing.T) {
 func TestResampleSameRate(t *testing.T) {
 	s := &Speaker{rate: 48000, gain: 1, pos: -1}
 	in := []byte{1, 0, 2, 0, 3, 0, 4, 0}
-	var got []int16
+	var got []float64
 	for k := 0; k < 2; k++ {
-		st := s.resample(in)
-		for i := 0; i+3 < len(st); i += 4 {
-			got = append(got, int16(st[i])|int16(st[i+1])<<8)
-		}
+		got = append(got, s.resample(in)...)
 	}
-	want := []int16{0, 1, 2, 3, 4, 1, 2, 3}
+	want := []float64{0, 1, 2, 3, 4, 1, 2, 3}
 	if len(got) != len(want) {
 		t.Fatalf("got %v want %v", got, want)
 	}

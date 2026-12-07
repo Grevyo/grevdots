@@ -375,7 +375,9 @@ func (d *Dot) ownJob(ev ButtonEvent) {
 		}
 		d.mu.Unlock()
 		d.spk.SetVolume(d.effectiveVolume())
-		go d.playChime()
+		if !d.spk.Playing() { // while something plays, hearing it change is enough
+			go d.playChime()
+		}
 		d.pokeState()
 	case btnMute:
 		if ev.Hold {
