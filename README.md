@@ -17,7 +17,7 @@ Turns a rooted Echo Dot (2nd gen) into a voice speaker for [Grev Home](https://g
 | Dot `/data/local/grev/grevdots.log` | log; one old copy kept as `.log.1` past 1 MB |
 | Dot `/system/etc/init/grev.rc` | keeps Amazon's services off; `deploy/grevdots.rc` adds the boot service |
 | Tablet, port 8471 | Grev Home's GrevDots API (`/dots/...`) |
-| GrevZima (192.168.1.2), ports 10400 / 10300 / 10200 | Wyoming openWakeWord, faster-whisper, Piper in Docker (`speech/grevzima.sh`) |
+| GrevZima (192.168.1.2), ports 10400 / 10300 / 10200 | Wyoming openWakeWord, faster-whisper, Piper or GrevMind's voices, in Docker (`speech/grevzima.sh`) |
 
 Once installed the Dot runs on its own from wall power: it starts from `grev.rc`, finds Grev Home over Wi-Fi,
 sets its clock from it, and uses the speech services on GrevZima. No computer needs to be connected.
@@ -36,14 +36,16 @@ Leave the Grev Home address empty and it searches the network; or set it with `-
 
 ## Speech server
 
-The three services run as Docker containers on GrevZima, CPU only, restarting by themselves:
+The three services run as Docker containers on GrevZima, restarting by themselves. This adds any that are
+missing, as plain CPU versions, and leaves the ones already there as they are:
 
 ```sh
 ssh grevzima 'sh -s' < speech/grevzima.sh
 ```
 
-Models are kept in `/DATA/AppData/grevdots-speech`. Remove with
-`docker rm -f grevdots-wake grevdots-stt grevdots-tts`.
+Models are kept in `/DATA/AppData/grevdots-speech`. To replace a service, remove it (`docker rm -f grevdots-wake`)
+and run this again. Once GrevMind's voice service (`grevmind-voice`) is set up it has port 10200, and `grevdots-tts`
+stays stopped as the way back.
 
 ## Checks
 
