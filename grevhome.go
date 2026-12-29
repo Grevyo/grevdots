@@ -50,6 +50,7 @@ type Voice struct {
 	Sensitivity  int    `json:"sensitivity"`
 	MemberID     string `json:"memberId"`
 	SpeakAnswers bool   `json:"speakAnswers"`
+	StopWord     string `json:"stopWord"` // said while it listens: stop at once ("" for none)
 }
 
 type Settings struct {
@@ -224,12 +225,17 @@ func (g *GrevHome) Press(ctx context.Context, button string, hold bool) (*Reply,
 }
 
 // Ask sends what was heard; voice is its Voice ID embedding, left out when nil.
-func (g *GrevHome) Ask(ctx context.Context, text string, voice []float32) (*Reply, error) {
+//
+// wake is what woke it and score how sure that was, for what Grev Home shows it
+// heard. Woken with nothing said, text is empty.
+func (g *GrevHome) Ask(ctx context.Context, text string, voice []float32, by woken) (*Reply, error) {
 	var r Reply
 	err := g.do(ctx, "POST", "/dots/me/ask", struct {
 		Text  string    `json:"text"`
 		Voice []float32 `json:"voice,omitempty"`
-	}{text, voice}, &r)
+		Wake  string    `json:"wake,omitempty"`
+		Score float64   `json:"score,omitempty"`
+	}{text, voice, by.name, by.score}, &r)
 	return &r, err
 }
 
