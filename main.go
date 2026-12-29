@@ -79,6 +79,7 @@ func main() {
 	go d.buttonLoop(buttons)
 	go d.voiceLoop()
 	go d.wakeLoop()
+	go d.calibrateEcho()
 	d.run() // finding Grev Home, pairing, settings; never returns
 }
 
@@ -351,15 +352,24 @@ func (d *Dot) buttonLoop(in <-chan ButtonEvent) {
 			d.ownJob(ev) // not added yet: buttons do their normal job
 			continue
 		}
+		release := func() {}
+		if ev.Button == btnAction {
+			release = holdMusic()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		r, err := d.gh.Press(ctx, ev.Button, ev.Hold)
 		cancel()
 		if err != nil {
 			logf("press: %v", err)
 			d.ownJob(ev)
+			release()
 			continue
 		}
 		d.handleReply(r, ev)
+		if r.Stop {
+			duckFor(duckStop)
+		}
+		release()
 	}
 }
 
@@ -432,6 +442,7 @@ type woken struct {
 }
 
 func (d *Dot) triggerListen(by woken) {
+	duckFor(duckBridge) // straight away, so the start of the request isn't lost in the music
 	select {
 	case d.wake <- by:
 	default:
@@ -493,6 +504,7 @@ func (d *Dot) chimeOn() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.settin
 func (d *Dot) playChime() {
 	speakMu.Lock()
 	defer speakMu.Unlock()
+	defer d.watchChime()() // also measures the speaker-to-mic delay
 	d.spk.SetVolume(d.effectiveVolume())
 	if err := d.spk.Begin(48000); err != nil {
 		logf("chime: %v", err)
@@ -664,6 +676,8 @@ const (
 // recording decides when to stop, from how loud each piece of sound is.
 type recording struct {
 	floor          float64 // the room's noise level
+	music          bool    // the tablet's music is playing here
+	recent         []roomLevel
 	smooth, voice  float64 // loudness now, and of the person speaking
 	started        bool
 	elapsed, quiet time.Duration
@@ -677,6 +691,9 @@ func newRecording(noise float64) *recording {
 func (r *recording) add(level float64, d time.Duration) verdict {
 	if !r.started && level > r.floor*speechRatio {
 		r.started, r.startedAt = true, r.elapsed
+	}
+	if r.music {
+		r.settle(level, d)
 	}
 	r.elapsed += d
 	r.smooth += (level - r.smooth) * math.Min(1, float64(d)/float64(voiceSmooth))
@@ -700,6 +717,23 @@ func (r *recording) add(level float64, d time.Duration) verdict {
 		return nothing
 	}
 	return keepOn
+}
+
+// settle brings the floor down to the quietest noiseWindow heard so far: it was
+// measured with the music at its usual loudness, and it's turned down now.
+func (r *recording) settle(level float64, d time.Duration) {
+	r.recent = append(r.recent, roomLevel{level, d})
+	var sum float64
+	var t time.Duration
+	for i := len(r.recent) - 1; i >= 0; i-- {
+		sum += r.recent[i].level * float64(r.recent[i].dur)
+		t += r.recent[i].dur
+		if t >= noiseWindow {
+			r.recent = r.recent[i:]
+			r.floor = math.Max(1, math.Min(r.floor, sum/float64(t)))
+			return
+		}
+	}
 }
 
 // stopped is the stop word being heard: what was said before it is still wanted.
@@ -890,6 +924,7 @@ func (d *Dot) record(follow bool, noise float64) []byte {
 	var audio []byte
 	var skipped time.Duration
 	r := newRecording(noise)
+	r.music = musicOn.Load()
 	for {
 		v := keepOn
 		select {
@@ -930,6 +965,7 @@ func (d *Dot) heardNothing(by woken) {
 }
 
 func (d *Dot) listenAndAsk(follow bool, by woken) {
+	defer holdMusic()()
 	noise := roomNoise(follow)
 	d.setBusy(true)
 	if !follow && d.chimeOn() {
@@ -968,4 +1004,18 @@ func (d *Dot) listenAndAsk(follow bool, by woken) {
 		return
 	}
 	d.handleReply(r, ButtonEvent{})
+	if r.Stop || asksToStop(text) {
+		duckFor(duckStop)
+	}
+}
+
+// asksToStop is whether what was said asks for something to stop, so the music
+// isn't turned back up just before the tablet stops it.
+func asksToStop(text string) bool {
+	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return r < 'a' || r > 'z' }) {
+		if w == "stop" || w == "pause" {
+			return true
+		}
+	}
+	return false
 }

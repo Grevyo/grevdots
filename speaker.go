@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os/exec"
@@ -176,8 +177,9 @@ func (d *Dot) tabletStream(w http.ResponseWriter, r *http.Request) {
 			q.push(buf)
 		}
 	}()
-	p := tabletPlayer{d: d}
+	p := tabletPlayer{d: d, gain: 1}
 	defer p.release()
+	defer musicStopped()
 	silence := make([]byte, tabletChunk)
 	idle := time.NewTimer(tabletIdle)
 	defer idle.Stop()
@@ -194,6 +196,7 @@ func (d *Dot) tabletStream(w http.ResponseWriter, r *http.Request) {
 				quiet = 0
 			}
 			if quiet >= tabletIdle {
+				musicStopped()
 				p.release() // the amplifier goes off; Begin opens it again without a pop
 				continue
 			}
@@ -221,6 +224,7 @@ func (d *Dot) tabletStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-q.more:
 		case <-idle.C:
+			musicStopped()
 			p.release() // nothing has arrived for tabletIdle
 		}
 	}
@@ -281,11 +285,12 @@ func (q *chunkQueue) pop() []byte {
 }
 
 // tabletPlayer plays the stream through the Dot's speaker, sharing it with say
-// and the chime: it only writes while it can take speakMu and the Dot isn't
-// listening or speaking; otherwise the chunk is dropped (ducked).
+// and the chime: it only writes while it can take speakMu, quietly while the
+// Dot listens to a request (see duck.go); otherwise the chunk is dropped.
 type tabletPlayer struct {
 	d    *Dot
-	open bool // the speaker was opened for the stream
+	open bool    // the speaker was opened for the stream
+	gain float64 // 1, or on its way to or at duckLevel
 }
 
 func (p *tabletPlayer) play(chunk []byte) {
@@ -294,7 +299,7 @@ func (p *tabletPlayer) play(chunk []byte) {
 		return
 	}
 	defer speakMu.Unlock()
-	if p.d.isBusy() {
+	if p.d.isBusy() && !musicDucked() {
 		if p.open {
 			p.d.spk.End() // go quiet (amplifier off) until the Dot is done
 			p.open = false
@@ -310,11 +315,49 @@ func (p *tabletPlayer) play(chunk []byte) {
 			}
 			p.open = true
 		}
-		if err := p.d.spk.Write(chunk); err == nil {
+		musicOn.Store(true)
+		if err := p.write(chunk); err == nil {
 			return
 		}
 		p.open = false // stopped (stop, a long press) or closed by say: open again
 	}
+}
+
+// write plays a chunk a little at a time, so the music goes down as soon as
+// the Dot is woken.
+func (p *tabletPlayer) write(chunk []byte) error {
+	const piece = tabletChunk / 4 // 5 ms
+	for len(chunk) > 0 {
+		n := min(piece, len(chunk))
+		to := 1.0
+		if musicDucked() {
+			to = duckLevel
+		}
+		if err := p.d.spk.Write(p.scale(chunk[:n], to)); err != nil {
+			return err
+		}
+		chunk = chunk[n:]
+	}
+	return nil
+}
+
+// scale gives pcm at the gain, gliding to a new one.
+func (p *tabletPlayer) scale(pcm []byte, to float64) []byte {
+	if p.gain == to && to == 1 {
+		return pcm
+	}
+	const step = float64(time.Second) / float64(duckRamp) / tabletRate
+	out := make([]byte, 0, len(pcm))
+	for i := 0; i+1 < len(pcm); i += 2 {
+		if p.gain < to {
+			p.gain = min(to, p.gain+step)
+		} else {
+			p.gain = max(to, p.gain-step)
+		}
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[i:]))) * p.gain
+		out = binary.LittleEndian.AppendUint16(out, uint16(int16(math.Round(v))))
+	}
+	return out
 }
 
 func (p *tabletPlayer) release() {

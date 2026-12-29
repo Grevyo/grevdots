@@ -29,6 +29,7 @@ const micGain = 8
 type Mic struct {
 	mu   sync.Mutex
 	subs map[chan []byte]struct{}
+	tap  func(mic, ref []float64) // hears the microphones and the speaker before anything's taken out
 }
 
 func NewMic() *Mic { return &Mic{subs: map[chan []byte]struct{}{}} }
@@ -47,6 +48,19 @@ func (m *Mic) Unsubscribe(ch chan []byte) {
 	m.mu.Unlock()
 }
 
+// setTap sets the tap; false if there is one already.
+func (m *Mic) setTap(tap func(mic, ref []float64)) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tap != nil {
+		return false
+	}
+	m.tap = tap
+	return true
+}
+
+func (m *Mic) endTap() { m.mu.Lock(); m.tap = nil; m.mu.Unlock() }
+
 // Run captures forever, reopening the device if it fails.
 func (m *Mic) Run(logf func(string, ...any)) {
 	for {
@@ -57,13 +71,29 @@ func (m *Mic) Run(logf func(string, ...any)) {
 			continue
 		}
 		buf := make([]byte, micPeriod*pcm.FrameBytes)
+		echo := newEchoCanceller(0)
 		for {
 			n, err := pcm.Read(buf)
 			if err != nil {
 				logf("mic read: %v", err)
 				break
 			}
-			out := mixMono(buf[:n*pcm.FrameBytes])
+			mic, ref := micAndRef(buf[:n*pcm.FrameBytes])
+			m.mu.Lock()
+			tap := m.tap
+			m.mu.Unlock()
+			if tap != nil {
+				tap(mic, ref)
+			}
+			var out []byte
+			if lag := int(echoLag.Load()); lag < 0 || n%echoBlock != 0 {
+				out = micPCM(mic)
+			} else {
+				if lag != echo.delay {
+					echo.setDelay(lag)
+				}
+				out = echo.clean(mic, ref)
+			}
 			m.mu.Lock()
 			for ch := range m.subs {
 				select {
@@ -80,23 +110,12 @@ func (m *Mic) Run(logf func(string, ...any)) {
 
 func s24(b []byte) int32 { return int32(b[0]) | int32(b[1])<<8 | int32(int8(b[2]))<<16 }
 
-// mixMono averages the chosen mics of interleaved S24_3LE frames into S16LE.
-func mixMono(in []byte) []byte {
-	frame := micChannels * 3
-	n := len(in) / frame
-	out := make([]byte, n*2)
-	for i := 0; i < n; i++ {
-		var sum int64
-		for _, c := range micMix {
-			sum += int64(s24(in[i*frame+c*3:]))
-		}
-		v := sum / int64(len(micMix)) >> 8 * micGain
-		if v > math.MaxInt16 {
-			v = math.MaxInt16
-		} else if v < math.MinInt16 {
-			v = math.MinInt16
-		}
-		binary.LittleEndian.PutUint16(out[i*2:], uint16(int16(v)))
+// micPCM turns 24-bit-sized samples into S16LE, lifted by micGain.
+func micPCM(x []float64) []byte {
+	out := make([]byte, 0, len(x)*2)
+	for _, v := range x {
+		v = math.Max(math.MinInt16, math.Min(math.MaxInt16, v*micGain/256))
+		out = binary.LittleEndian.AppendUint16(out, uint16(int16(v)))
 	}
 	return out
 }
