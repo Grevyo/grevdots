@@ -51,6 +51,7 @@ stays stopped as the way back.
 
 ```sh
 adb shell /data/local/grev/grevdots -test ring      # red, green, blue, then a pairing code
+adb shell /data/local/grev/grevdots -test echo      # 20 s of made-up music: how much of it is taken out of the microphones (stop the service first)
 adb shell /data/local/grev/grevdots -test chime
 adb shell /data/local/grev/grevdots -test buttons   # press each, short then held
 adb shell /data/local/grev/grevdots -test mic

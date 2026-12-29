@@ -31,7 +31,7 @@ type Dot struct {
 	muted    bool
 	volume   int // user volume 0-10 (before quiet hours)
 	busy     bool
-	wake     chan struct{}
+	wake     chan woken
 	stateNow chan struct{}
 }
 
@@ -43,7 +43,7 @@ func main() {
 	cfgFlag := flag.String("config", configPath, "settings file")
 	grevHome := flag.String("grev-home", "", "set the Grev Home address (tablet IP) and save it")
 	speech := flag.String("speech", "", "set the speech server address and save it")
-	test := flag.String("test", "", "hardware check: ring|chime|buttons|mic|speech")
+	test := flag.String("test", "", "hardware check: ring|chime|echo|buttons|mic|speech")
 	flag.Parse()
 	configPath = *cfgFlag
 
@@ -65,7 +65,7 @@ func main() {
 	stopBootAnimation()
 	setupMixer(logf)
 	d := &Dot{cfg: cfg, ring: NewRing(), mic: NewMic(), spk: NewSpeaker(), settings: DefaultSettings(),
-		volume: 5, wake: make(chan struct{}, 1), stateNow: make(chan struct{}, 1), revision: -1}
+		volume: 5, wake: make(chan woken, 1), stateNow: make(chan struct{}, 1), revision: -1}
 	if *test != "" {
 		runTest(d, *test)
 		return
@@ -79,6 +79,7 @@ func main() {
 	go d.buttonLoop(buttons)
 	go d.voiceLoop()
 	go d.wakeLoop()
+	go d.calibrateEcho()
 	d.run() // finding Grev Home, pairing, settings; never returns
 }
 
@@ -351,15 +352,24 @@ func (d *Dot) buttonLoop(in <-chan ButtonEvent) {
 			d.ownJob(ev) // not added yet: buttons do their normal job
 			continue
 		}
+		release := func() {}
+		if ev.Button == btnAction {
+			release = holdMusic()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		r, err := d.gh.Press(ctx, ev.Button, ev.Hold)
 		cancel()
 		if err != nil {
 			logf("press: %v", err)
 			d.ownJob(ev)
+			release()
 			continue
 		}
 		d.handleReply(r, ev)
+		if r.Stop {
+			duckFor(duckStop)
+		}
+		release()
 	}
 }
 
@@ -375,7 +385,9 @@ func (d *Dot) ownJob(ev ButtonEvent) {
 		}
 		d.mu.Unlock()
 		d.spk.SetVolume(d.effectiveVolume())
-		go d.playChime()
+		if !d.spk.Playing() { // while something plays, hearing it change is enough
+			go d.playChime()
+		}
 		d.pokeState()
 	case btnMute:
 		if ev.Hold {
@@ -395,7 +407,7 @@ func (d *Dot) ownJob(ev ButtonEvent) {
 		if ev.Hold {
 			d.spk.Stop()
 		} else {
-			d.triggerListen()
+			d.triggerListen(woken{name: "button"})
 		}
 	}
 }
@@ -412,7 +424,7 @@ func (d *Dot) handleReply(r *Reply, ev ButtonEvent) {
 	}
 	if r.Listen {
 		followUp.Store(true) // record straight after speaking: no wake word, no chime
-		d.triggerListen()
+		d.triggerListen(woken{})
 	}
 }
 
@@ -422,9 +434,17 @@ func (d *Dot) speakAnswers() bool {
 	return d.settings.Voice.SpeakAnswers
 }
 
-func (d *Dot) triggerListen() {
+// woken is what made the Dot listen: a wake word and how sure the wake service
+// was of it (0 to 1), "button", or nothing when Grev Home asked it to.
+type woken struct {
+	name  string
+	score float64
+}
+
+func (d *Dot) triggerListen(by woken) {
+	duckFor(duckBridge) // straight away, so the start of the request isn't lost in the music
 	select {
-	case d.wake <- struct{}{}:
+	case d.wake <- by:
 	default:
 	}
 }
@@ -484,6 +504,7 @@ func (d *Dot) chimeOn() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.settin
 func (d *Dot) playChime() {
 	speakMu.Lock()
 	defer speakMu.Unlock()
+	defer d.watchChime()() // also measures the speaker-to-mic delay
 	d.spk.SetVolume(d.effectiveVolume())
 	if err := d.spk.Begin(48000); err != nil {
 		logf("chime: %v", err)
@@ -503,6 +524,32 @@ func (d *Dot) wakeWord() string {
 	return d.settings.Voice.WakeWord
 }
 
+// sureness is how sure the wake service must be for a sensitivity of 1 (only
+// when it's certain) to 10 (very easily): the score, and for how many 80 ms
+// frames in a row. A cough or a bang rarely lasts two.
+func sureness(sensitivity int) (threshold float64, frames int) {
+	s := min(max(sensitivity, 1), 10)
+	threshold = 0.5 + 0.1*float64(5-s)
+	if s > 5 {
+		threshold = 0.5 - 0.05*float64(s-5)
+	}
+	switch {
+	case s <= 2:
+		frames = 3
+	case s <= 7:
+		frames = 2
+	default:
+		frames = 1
+	}
+	return threshold, frames
+}
+
+func (d *Dot) sensitivity() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.settings.Voice.Sensitivity
+}
+
 // wakeLoop streams the mic to openWakeWord on the server while the Dot is
 // idle, unmuted and paired, and wakes the voice loop on a detection.
 func (d *Dot) wakeLoop() {
@@ -519,19 +566,20 @@ func (d *Dot) wakeLoop() {
 }
 
 func (d *Dot) streamWake() error {
-	word := d.wakeWord()
+	word, sens := d.wakeWord(), d.sensitivity()
+	threshold, frames := sureness(sens)
 	w, err := wyDial(d.speechAddr(d.cfg.WakePort))
 	if err != nil {
 		return err
 	}
 	defer w.Close()
-	if err := w.Send("detect", map[string]any{"names": []string{word}}, nil); err != nil {
+	if err := w.Send("detect", map[string]any{"names": []string{word}, "threshold": threshold, "frames": frames}, nil); err != nil {
 		return err
 	}
 	if err := w.Send("audio-start", audioFormat(micRate), nil); err != nil {
 		return err
 	}
-	detected := make(chan string, 1)
+	detected := make(chan woken, 1)
 	readErr := make(chan error, 1)
 	go func() {
 		for {
@@ -542,8 +590,9 @@ func (d *Dot) streamWake() error {
 			}
 			if ev.Type == "detection" {
 				name, _ := ev.Data["name"].(string)
+				score, _ := ev.Data["score"].(float64)
 				select {
-				case detected <- name:
+				case detected <- woken{name, score}:
 				default:
 				}
 			}
@@ -555,15 +604,15 @@ func (d *Dot) streamWake() error {
 	const chunk = 1280 * 2 // 80 ms, what openWakeWord works in
 	for {
 		select {
-		case name := <-detected:
-			logf("wake word %q", name)
-			d.triggerListen()
+		case by := <-detected:
+			logf("wake word %q (%.2f)", by.name, by.score)
+			d.triggerListen(by)
 			// reconnect afterwards so the detector starts fresh
 			return nil
 		case err := <-readErr:
 			return err
 		case pcm := <-mic:
-			if d.wakeWord() != word || d.isMuted() || d.cfg.Key == "" {
+			if d.wakeWord() != word || d.sensitivity() != sens || d.isMuted() || d.cfg.Key == "" {
 				return nil
 			}
 			if d.isBusy() {
@@ -587,12 +636,12 @@ var followUp atomic.Bool
 
 func (d *Dot) voiceLoop() {
 	go d.watchRoom()
-	for range d.wake {
+	for by := range d.wake {
 		follow := followUp.Swap(false)
 		if d.isMuted() {
 			continue
 		}
-		d.listenAndAsk(follow)
+		d.listenAndAsk(follow, by)
 	}
 }
 
@@ -608,7 +657,92 @@ const (
 )
 
 // Loudness compared with the room's noise level (a ratio, not a fixed level).
-const speechRatio = 3.0 // speech is clearly louder than the room; anything below is quiet
+const (
+	speechRatio = 3.0                     // speech is clearly louder than the room; anything below is quiet
+	voiceRatio  = 0.3                     // and once someone has spoken, anything this far below their voice is too
+	voiceSmooth = 200 * time.Millisecond  // their voice's loudness is over this long, so a click or bang isn't it
+	voiceHalf   = 4 * time.Second         // and it's forgotten by half in this long, for someone who gets quieter
+	stopAlone   = 1500 * time.Millisecond // speech no longer than this when the stop word is heard was only the stop word
+)
+
+type verdict int
+
+const (
+	keepOn  verdict = iota
+	done            // they've finished: use it
+	nothing         // nobody spoke
+)
+
+// recording decides when to stop, from how loud each piece of sound is.
+type recording struct {
+	floor          float64 // the room's noise level
+	music          bool    // the tablet's music is playing here
+	recent         []roomLevel
+	smooth, voice  float64 // loudness now, and of the person speaking
+	started        bool
+	elapsed, quiet time.Duration
+	startedAt      time.Duration
+}
+
+func newRecording(noise float64) *recording {
+	return &recording{floor: math.Max(noise, 1)} // a completely silent room would make any sound speech
+}
+
+func (r *recording) add(level float64, d time.Duration) verdict {
+	if !r.started && level > r.floor*speechRatio {
+		r.started, r.startedAt = true, r.elapsed
+	}
+	if r.music {
+		r.settle(level, d)
+	}
+	r.elapsed += d
+	r.smooth += (level - r.smooth) * math.Min(1, float64(d)/float64(voiceSmooth))
+	r.voice = math.Max(r.voice*math.Pow(0.5, float64(d)/float64(voiceHalf)), r.smooth)
+	switch {
+	case !r.started:
+	case level > math.Max(r.floor*speechRatio, r.voice*voiceRatio):
+		r.quiet = 0
+	default:
+		r.quiet += d // music or a fan that's quieter than the person can't hold it open
+	}
+	switch {
+	case r.elapsed >= maxRecording && r.started:
+		return done
+	case r.elapsed >= maxRecording:
+		return nothing
+	case r.elapsed < minRecording:
+	case r.started && r.quiet >= endQuiet:
+		return done
+	case !r.started && r.elapsed >= noSpeechLimit:
+		return nothing
+	}
+	return keepOn
+}
+
+// settle brings the floor down to the quietest noiseWindow heard so far: it was
+// measured with the music at its usual loudness, and it's turned down now.
+func (r *recording) settle(level float64, d time.Duration) {
+	r.recent = append(r.recent, roomLevel{level, d})
+	var sum float64
+	var t time.Duration
+	for i := len(r.recent) - 1; i >= 0; i-- {
+		sum += r.recent[i].level * float64(r.recent[i].dur)
+		t += r.recent[i].dur
+		if t >= noiseWindow {
+			r.recent = r.recent[i:]
+			r.floor = math.Max(1, math.Min(r.floor, sum/float64(t)))
+			return
+		}
+	}
+}
+
+// stopped is the stop word being heard: what was said before it is still wanted.
+func (r *recording) stopped() verdict {
+	if !r.started || r.elapsed-r.startedAt <= stopAlone {
+		return nothing
+	}
+	return done
+}
 
 func pcmDur(b []byte) time.Duration { return time.Duration(len(b)/2) * time.Second / micRate }
 
@@ -704,54 +838,134 @@ func roomNoise(follow bool) float64 {
 	return best
 }
 
-// record captures speech, counting from its first chunk. noise is the room's
-// level measured before listening (roomNoise); speech is louder than
-// speechRatio times that, and anything below is quiet. After speech has
-// started it stops on endQuiet of continuous quiet; with no speech it gives
-// up after noSpeechLimit. Never shorter than minRecording, never longer than
-// maxRecording. With follow, the first echoSkip is thrown away (the Dot's own
+// stopWatch sends what's being recorded to the wake service as well, which
+// listens for the stop word.
+type stopWatch struct {
+	pcm   chan []byte
+	heard chan struct{}
+}
+
+// watchStop starts one, or gives one that never hears anything when no stop
+// word is set. Recording never waits for it, or needs it to be working.
+func (d *Dot) watchStop() *stopWatch {
+	s := &stopWatch{pcm: make(chan []byte, 1024), heard: make(chan struct{}, 1)} // 1024: all of the longest recording
+	d.mu.Lock()
+	word, wake := d.settings.Voice.StopWord, d.settings.Voice.WakeWord
+	d.mu.Unlock()
+	if word == "" || word == wake || d.cfg.SpeechHost == "" {
+		return s
+	}
+	go func() {
+		if err := s.run(d.speechAddr(d.cfg.WakePort), word); err != nil {
+			logf("stop word: %v", err)
+		}
+	}()
+	return s
+}
+
+func (s *stopWatch) run(addr, word string) error {
+	w, err := wyDial(addr)
+	if err != nil {
+		return err
+	}
+	defer w.Close() // ends the reader below
+	if err := w.Send("detect", map[string]any{"names": []string{word}, "threshold": 0.5, "frames": 1}, nil); err != nil {
+		return err
+	}
+	if err := w.Send("audio-start", audioFormat(micRate), nil); err != nil {
+		return err
+	}
+	go func() {
+		for {
+			ev, err := w.Recv(0)
+			if err != nil {
+				return
+			}
+			// a wake service that doesn't know the word listens for another: not ours
+			if name, _ := ev.Data["name"].(string); ev.Type == "detection" && name == word {
+				select {
+				case s.heard <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	const chunk = 1280 * 2 // 80 ms
+	var pending []byte
+	for pcm := range s.pcm {
+		pending = append(pending, pcm...)
+		for len(pending) >= chunk {
+			dd, p := audioChunk(micRate, pending[:chunk])
+			if err := w.Send("audio-chunk", dd, p); err != nil {
+				return err
+			}
+			pending = pending[chunk:]
+		}
+	}
+	return nil
+}
+
+func (s *stopWatch) add(pcm []byte) {
+	select {
+	case s.pcm <- pcm:
+	default:
+	}
+}
+
+// record captures speech, counting from its first chunk, until recording says
+// it's finished or the stop word is heard; nil if there's nothing to use. noise
+// is the room's level measured before listening (roomNoise). With follow, the first echoSkip is thrown away (the Dot's own
 // echo); the microphone itself stays open throughout.
 func (d *Dot) record(follow bool, noise float64) []byte {
 	mic := d.mic.Subscribe()
 	defer d.mic.Unsubscribe(mic)
-	dur := pcmDur
+	stop := d.watchStop()
+	defer close(stop.pcm)
 	var audio []byte
 	var skipped time.Duration
-	started := false
-	quiet := time.Duration(0)
-	floor := math.Max(noise, 1) // a completely silent room would make any sound speech
-	for pcm := range mic {
-		if follow && skipped < echoSkip {
-			skipped += dur(pcm)
-			continue
-		}
-		audio = append(audio, pcm...)
-		level := rms(pcm)
-		elapsed := dur(audio)
-		switch {
-		case level > floor*speechRatio:
-			started = true
-			quiet = 0
-		case started:
-			quiet += dur(pcm) // anything below clear speech counts as quiet (a fan or TV can't hold it open)
-		}
-		switch {
-		case elapsed >= maxRecording:
-			if !started {
-				return nil
+	r := newRecording(noise)
+	r.music = musicOn.Load()
+	for {
+		v := keepOn
+		select {
+		case <-stop.heard:
+			v = r.stopped()
+			logf("told to stop listening")
+		case pcm := <-mic:
+			if follow && skipped < echoSkip {
+				skipped += pcmDur(pcm)
+				continue
 			}
+			audio = append(audio, pcm...)
+			stop.add(pcm)
+			v = r.add(rms(pcm), pcmDur(pcm))
+		}
+		switch v {
+		case done:
 			return audio
-		case elapsed < minRecording:
-		case started && quiet >= endQuiet:
-			return audio
-		case !started && elapsed >= noSpeechLimit:
+		case nothing:
 			return nil
 		}
 	}
-	return audio
 }
 
-func (d *Dot) listenAndAsk(follow bool) {
+// heardNothing tells Grev Home the wake word went off and nobody spoke, so a
+// Dot that keeps waking by itself shows. The button or a follow-up isn't that.
+func (d *Dot) heardNothing(by woken) {
+	if by.name == "" || by.name == "button" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := d.gh.Ask(ctx, "", nil, by); err != nil {
+			logf("ask: %v", err)
+		}
+	}()
+}
+
+func (d *Dot) listenAndAsk(follow bool, by woken) {
+	defer holdMusic()()
 	noise := roomNoise(follow)
 	d.setBusy(true)
 	if !follow && d.chimeOn() {
@@ -762,6 +976,7 @@ func (d *Dot) listenAndAsk(follow bool) {
 	d.setBusy(false)
 	if len(audio) == 0 {
 		d.ring.Set(ModeIdle)
+		d.heardNothing(by)
 		return
 	}
 	d.ring.Set(ModeThinking)
@@ -773,11 +988,14 @@ func (d *Dot) listenAndAsk(follow bool) {
 			logf("speech to text: %v", err)
 		}
 		d.ring.Set(ModeIdle)
+		if err == nil {
+			d.heardNothing(by)
+		}
 		return
 	}
 	logf("heard %d characters", len(text)) // what's said stays out of the log
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	r, err := d.gh.Ask(ctx, text, voice())
+	r, err := d.gh.Ask(ctx, text, voice(), by)
 	cancel()
 	d.ring.Set(ModeIdle)
 	if err != nil {
@@ -786,4 +1004,18 @@ func (d *Dot) listenAndAsk(follow bool) {
 		return
 	}
 	d.handleReply(r, ButtonEvent{})
+	if r.Stop || asksToStop(text) {
+		duckFor(duckStop)
+	}
+}
+
+// asksToStop is whether what was said asks for something to stop, so the music
+// isn't turned back up just before the tablet stops it.
+func asksToStop(text string) bool {
+	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return r < 'a' || r > 'z' }) {
+		if w == "stop" || w == "pause" {
+			return true
+		}
+	}
+	return false
 }

@@ -20,7 +20,10 @@ mkdir -p $D/openwakeword $D/whisper $D/piper
 if ! have grevdots-wake; then
     W="--preload-model alexa --preload-model hey_jarvis"
     [ ! -e $D/openwakeword/grevmind.tflite ] || W="--preload-model grevmind"
-    docker run -d --name grevdots-wake $C --cpus 1 --memory 1g -p 10400:10400 -v $D/openwakeword:/custom \
+    # Ours, so each Dot can say how sure it must be. Copy it there first:
+    #   scp speech/wake/handler.py grevzima:/DATA/AppData/grevdots-speech/wake-handler.py
+    H=""; [ ! -f $D/wake-handler.py ] || H="-v $D/wake-handler.py:/usr/src/wyoming_openwakeword/handler.py:ro"
+    docker run -d --name grevdots-wake $C --cpus 1 --memory 1g -p 10400:10400 -v $D/openwakeword:/custom $H \
         rhasspy/wyoming-openwakeword --custom-model-dir /custom $W
 fi
 have grevdots-stt || docker run -d --name grevdots-stt $C --cpus 3 --memory 3g -p 10300:10300 -v $D/whisper:/data \
