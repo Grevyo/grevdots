@@ -1,9 +1,12 @@
 package main
 
-// Hardware checks, run by hand over adb: grevdots -test ring|chime|buttons|mic|speech
+// Hardware checks, run by hand over adb: grevdots -test ring|chime|echo|buttons|mic|speech
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
+	"sync"
 	"time"
 )
 
@@ -28,6 +31,8 @@ func runTest(d *Dot, what string) {
 		time.Sleep(9 * time.Second)
 		d.ring.Set(ModeIdle)
 		time.Sleep(200 * time.Millisecond)
+	case "echo":
+		testEcho(d)
 	case "chime":
 		d.playChime()
 	case "buttons":
@@ -116,4 +121,68 @@ func to16k(pcm []byte, rate int) []byte {
 		out = append(out, byte(v), byte(uint16(v)>>8))
 	}
 	return out
+}
+
+// testEcho plays made-up music and shows how much of it is taken out of what
+// the microphones hear, every two seconds: 14 s at the usual volume, then 6 s
+// turned down as it is while listening.
+func testEcho(d *Dot) {
+	go d.mic.Run(logf)
+	d.calibrateEcho()
+	time.Sleep(time.Second)
+	var mu sync.Mutex
+	var raw, ref, clean float64
+	d.mic.setTap(func(m, r []float64) {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range m {
+			raw += m[i] * micGain / 256 * m[i] * micGain / 256
+			ref += r[i] / 256 * r[i] / 256
+		}
+	})
+	heard := d.mic.Subscribe()
+	go func() {
+		for pcm := range heard {
+			v := rms(pcm)
+			mu.Lock()
+			clean += v * v * float64(len(pcm)/2)
+			mu.Unlock()
+		}
+	}()
+	show := func(what string) {
+		mu.Lock()
+		defer mu.Unlock()
+		level := func(v float64) float64 { return math.Sqrt(v / 2 / micRate) }
+		fmt.Printf("%-9s speaker %6.0f  microphones %6.0f  cleaned %6.0f  %5.1f dB quieter\n", what, level(ref), level(raw), level(clean), echoDrop(raw, clean))
+		raw, ref, clean = 0, 0, 0
+	}
+	time.Sleep(2 * time.Second)
+	show("quiet")
+	p := tabletPlayer{d: d, gain: 1}
+	defer p.release()
+	notes := []float64{165, 220, 277, 330, 440, 660, 1320, 2640}
+	release := func() {}
+	low, seed := 0.0, uint32(1)
+	for n := 0; n < 20*tabletRate; {
+		pcm := make([]byte, tabletChunk)
+		for i := 0; i < len(pcm); i, n = i+2, n+1 {
+			t := float64(n) / tabletRate
+			var v float64
+			for k, f := range notes {
+				v += math.Sin(2*math.Pi*f*math.Pow(2, math.Mod(math.Floor(t*2)*float64(k+3), 5)/12)*t) / float64(k+2)
+			}
+			seed = seed*1664525 + 1013904223
+			low += 0.5 * (float64(int32(seed))/math.MaxInt32 - low)
+			v += 2 * low * math.Exp(-math.Mod(t*2, 1)*12)
+			binary.LittleEndian.PutUint16(pcm[i:], uint16(int16(7000*v)))
+		}
+		p.play(pcm)
+		if n%(2*tabletRate) == 0 {
+			if n == 14*tabletRate {
+				release = holdMusic()
+			}
+			show(fmt.Sprintf("%d s", n/tabletRate))
+		}
+	}
+	release()
 }
