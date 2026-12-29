@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
@@ -18,7 +19,10 @@ const (
 	tabletSpeakerPort = 8472
 	tabletRate        = 48000               // the stream: raw 48 kHz 16-bit signed little-endian mono, no header
 	tabletChunk       = tabletRate / 50 * 2 // 20 ms of it, in bytes
-	tabletQueue       = 6                   // chunks waiting to play (120 ms)
+	tabletQueue       = 7                   // most chunks kept waiting (140 ms, within 150); the oldest go beyond that
+	tabletStart       = 3                   // chunks (60 ms) gathered before playing, and again after running dry
+	tabletQuiet       = 8                   // samples within ±8 count as silence
+	tabletIdle        = 2 * time.Second     // that long silent (or with nothing arriving) and the speaker closes
 	firewallCheck     = 30 * time.Second    // how often the firewall rule for the port is checked
 	tabletHeader      = "X-GrevDot-Speaker" // carries the token
 	homeNetwork       = "192.168.0.0/16"    // where the tablet may connect from
@@ -161,41 +165,119 @@ func (d *Dot) tabletStream(w http.ResponseWriter, r *http.Request) {
 
 	// Read as it arrives; if playback falls behind, drop the oldest so the
 	// sound stays in step with the video.
-	queue := make(chan []byte, tabletQueue)
+	q := newChunkQueue()
 	go func() {
-		defer close(queue)
+		defer q.finish()
 		for {
 			buf := make([]byte, tabletChunk)
 			if _, err := io.ReadFull(r.Body, buf); err != nil {
 				return
 			}
-			for {
-				select {
-				case queue <- buf:
-				default:
-					select {
-					case <-queue:
-					default:
-					}
-					continue
-				}
-				break
-			}
+			q.push(buf)
 		}
 	}()
 	p := tabletPlayer{d: d}
 	defer p.release()
+	silence := make([]byte, tabletChunk)
+	idle := time.NewTimer(tabletIdle)
+	defer idle.Stop()
+	gathering := true // waiting for tabletStart chunks before playing
+	var quiet time.Duration
 	for {
+		n, done := q.state()
+		if n > 0 && (!gathering || n >= tabletStart || done) {
+			gathering = false
+			chunk := q.pop()
+			if silent(chunk) {
+				quiet += time.Second * tabletChunk / 2 / tabletRate
+			} else {
+				quiet = 0
+			}
+			if quiet >= tabletIdle {
+				p.release() // the amplifier goes off; Begin opens it again without a pop
+				continue
+			}
+			p.play(chunk)
+			continue
+		}
+		if done {
+			return
+		}
+		if !gathering { // ran dry: 20 ms of silence rather than an underrun, then gather again
+			if p.open {
+				p.play(silence)
+			}
+			gathering = true
+		}
+		if !idle.Stop() {
+			select {
+			case <-idle.C:
+			default:
+			}
+		}
+		idle.Reset(tabletIdle)
 		select {
 		case <-ctx.Done():
 			return
-		case chunk, ok := <-queue:
-			if !ok {
-				return
-			}
-			p.play(chunk)
+		case <-q.more:
+		case <-idle.C:
+			p.release() // nothing has arrived for tabletIdle
 		}
 	}
+}
+
+// silent reports whether every sample of a chunk is within ±tabletQuiet.
+func silent(chunk []byte) bool {
+	for i := 0; i+1 < len(chunk); i += 2 {
+		if v := int16(binary.LittleEndian.Uint16(chunk[i:])); v > tabletQuiet || v < -tabletQuiet {
+			return false
+		}
+	}
+	return true
+}
+
+// chunkQueue holds the stream's chunks between the network and the speaker.
+type chunkQueue struct {
+	mu     sync.Mutex
+	chunks [][]byte
+	done   bool          // the stream has ended
+	more   chan struct{} // told when a chunk arrives or the stream ends
+}
+
+func newChunkQueue() *chunkQueue { return &chunkQueue{more: make(chan struct{}, 1)} }
+
+// push adds a chunk, dropping the oldest beyond tabletQueue.
+func (q *chunkQueue) push(b []byte) {
+	q.mu.Lock()
+	q.chunks = append(q.chunks, b)
+	if len(q.chunks) > tabletQueue {
+		q.chunks = q.chunks[len(q.chunks)-tabletQueue:]
+	}
+	q.mu.Unlock()
+	q.tell()
+}
+
+func (q *chunkQueue) finish() { q.mu.Lock(); q.done = true; q.mu.Unlock(); q.tell() }
+
+func (q *chunkQueue) tell() {
+	select {
+	case q.more <- struct{}{}:
+	default:
+	}
+}
+
+func (q *chunkQueue) state() (n int, done bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.chunks), q.done
+}
+
+func (q *chunkQueue) pop() []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	b := q.chunks[0]
+	q.chunks = q.chunks[1:]
+	return b
 }
 
 // tabletPlayer plays the stream through the Dot's speaker, sharing it with say
